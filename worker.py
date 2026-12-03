@@ -48,23 +48,17 @@ class RLWorker:
         self.local_batch: list[learner_pb2.Transition] = []
         
     def _rpc_with_retry(self, rpc_fn, max_retries:int = 5, base_delay:float = 0.5, max_delay:float = 10.0):
-        try:
-            ack = rpc_fn()
-            return ack
-        except grpc.RpcError as e:
-            if e.code() in RETRYABLE_CODES:
-                delay = base_delay
-                i = 0
-                while i < max_retries:
-                    time.sleep(delay)
-                    i += 1
-                    delay = min(max_delay, base_delay * 2 ** i) + np.random.uniform(0, 0.3 * base_delay)
-                    try:
-                        ack = rpc_fn()
-                        return ack
-                    except grpc.RpcError as e:
-                        continue
-            return None
+        for i in range(max_retries + 1):
+            try:
+                return rpc_fn()
+            except grpc.RpcError as e:
+                if e.code() not in RETRYABLE_CODES or i == max_retries:
+                    raise
+            delay = min(max_delay, base_delay * 2 ** i) + np.random.uniform(0, 0.3 * base_delay)
+            i += 1
+            print(f"Worker {self.worker_id}: try {i + 1}, delay {self.delay:.2f}")
+            time.sleep(delay)
+        return None
                     
         
     def select_action(self, state: np.ndarray) -> int:
@@ -178,8 +172,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.worker_index and args.num_worker:
-        if args.epsilon:
+    if args.worker_index is not None and args.num_worker is not None:
+        if args.epsilon is not None:
             epsilon = compute_worker_epsilon(args.worker_index, args.num_worker, args.epsilon)
         else:
             epsilon = compute_worker_epsilon(args.worker_index, args.num_worker)
@@ -189,7 +183,7 @@ def main():
         elif args.epsilon:
             epsilon = args.epsilon        
         else:
-            epsilon = 0.4    
+            epsilon = 0.4
         
     worker = RLWorker(worker_id=args.worker_id,
                       target=args.target,
