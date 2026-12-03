@@ -55,11 +55,9 @@ class RLWorker:
                 if e.code() not in RETRYABLE_CODES or i == max_retries:
                     raise
             delay = min(max_delay, base_delay * 2 ** i) + np.random.uniform(0, 0.3 * base_delay)
-            i += 1
-            print(f"Worker {self.worker_id}: try {i + 1}, delay {self.delay:.2f}")
+            print(f"Worker {self.worker_id}: retry {i + 1}/{max_retries}, delay {delay:.2f}")
             time.sleep(delay)
-        return None
-                    
+        return None          
         
     def select_action(self, state: np.ndarray) -> int:
         if self.epsilon > np.random.uniform(0, 1):
@@ -72,7 +70,7 @@ class RLWorker:
     
     def pull_weights(self) -> bool:
         request = learner_pb2.WeightsRequest(worker_id=self.worker_id, current_version=self.local_version)
-        response = self.stub.GetWeights(request)
+        response = self._rpc_with_retry(lambda: self.stub.GetWeights(request, timeout=5.0))
         if response.updated:
             self.local_version = response.model_version
             new_state_dict = weights_utils.proto_to_state_dict(response.tensors)
@@ -88,7 +86,7 @@ class RLWorker:
             batch = learner_pb2.TransitionBatch(workerid = self.worker_id,
                                         model_version = self.local_version,
                                         transition=self.local_batch)
-            ack = self.stub.PushTransitions(batch)
+            ack = self._rpc_with_retry(lambda: self.stub.PushTransitions(batch, timeout=5.0))
             self.local_batch.clear()
             return ack
         
@@ -150,7 +148,9 @@ def compute_worker_epsilon(worker_index : int,
                             num_workers: int,
                             epsilon: float = 0.4,
                             alpha: float = 4):
-    if num_workers < 1 or not(worker_index >= 0 and worker_index < num_workers):
+    if not(worker_index >= 0 and worker_index < num_workers):
+       raise ValueError("worker_index must be in [0; num_workers - 1]")
+    if num_workers <= 1:
         return epsilon
     
     return epsilon ** (1 + worker_index * alpha / (num_workers - 1))
@@ -178,9 +178,9 @@ def main():
         else:
             epsilon = compute_worker_epsilon(args.worker_index, args.num_worker)
     else:
-        if args.worker_index or args.num_worker:
+        if args.worker_index is not None or args.num_worker is not None:
             raise ValueError("Both worker_index and num_worker need to be given")
-        elif args.epsilon:
+        elif args.epsilon is not None:
             epsilon = args.epsilon        
         else:
             epsilon = 0.4
