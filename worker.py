@@ -12,9 +12,11 @@ import numpy as np
 import torch
 import weights_utils
 from collections import deque
+import time
 
 
 torch.set_num_threads(1)
+RETRYABLE_CODES = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
 
 class RLWorker:
     def __init__(self,
@@ -44,6 +46,26 @@ class RLWorker:
         self.channel = grpc.insecure_channel(target)
         self.stub = learner_pb2_grpc.LearnerServiceStub(self.channel)
         self.local_batch: list[learner_pb2.Transition] = []
+        
+    def _rpc_with_retry(self, rpc_fn, max_retries:int = 5, base_delay:float = 0.5, max_delay:float = 10.0):
+        try:
+            ack = rpc_fn()
+            return ack
+        except grpc.RpcError as e:
+            if e.code() in RETRYABLE_CODES:
+                delay = base_delay
+                i = 0
+                while i < max_retries:
+                    time.sleep(delay)
+                    i += 1
+                    delay = min(max_delay, base_delay * 2 ** i) + np.random.uniform(0, 0.3 * base_delay)
+                    try:
+                        ack = rpc_fn()
+                        return ack
+                    except grpc.RpcError as e:
+                        continue
+            return None
+                    
         
     def select_action(self, state: np.ndarray) -> int:
         if self.epsilon > np.random.uniform(0, 1):
