@@ -13,6 +13,7 @@ class ReplayBuffer():
         self.ptr = 0
         self.size = 0
         self.capacity = capacity
+        self.total_pushed = 0
         
     def __len__(self):
         return self.size
@@ -28,6 +29,7 @@ class ReplayBuffer():
         self.dones[self.ptr] = done
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.capacity, self.size + 1)
+        self.total_pushed += 1
         
     def sample(self, batch_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -72,6 +74,7 @@ class ThreadSafeReplayBuffer(ReplayBuffer):
             return
         
         with self.lock:
+            self.total_pushed += n
             if n >= self.capacity:
                 self.states[:] = states[n - self.capacity:]
                 self.actions[:] = actions[n - self.capacity:]
@@ -108,6 +111,10 @@ class ThreadSafeReplayBuffer(ReplayBuffer):
                 
                 self.ptr = rest
                 self.size = self.capacity
+    
+    def get_total_pushed(self):
+        with self.lock:
+            return self.total_pushed
 
 
 

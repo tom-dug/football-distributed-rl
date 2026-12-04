@@ -69,13 +69,22 @@ def training_loop(agent:DQNAgent,
                   stop_event: threading.Event,
                   batch_size: int = 64,
                   min_buffer_size: int = 1000,
-                  publish_frequency: int = 10):
+                  publish_frequency: int = 10,
+                  target_utd: float = 0.5):
     step = 0
     past_losses = deque(maxlen=20)
     while not stop_event.is_set() and len(buffer) < min_buffer_size:
         time.sleep(0.1)
+    start_pushed = buffer.get_total_pushed()
+    last_log_time, last_log_step, last_log_pushed = time.monotonic(), 0, start_pushed
     while not stop_event.is_set():
-        time.sleep(0.01)            # TODO: Temporary fix for learner being too fast
+        
+        new_transitions = buffer.get_total_pushed() - start_pushed
+        while step >= new_transitions * target_utd and not stop_event.is_set():
+            time.sleep(0.005)
+            new_transitions = buffer.get_total_pushed() - start_pushed
+        if stop_event.is_set():
+            break
         batch = buffer.sample(batch_size)
         loss = agent.update(batch)
         past_losses.append(loss)
@@ -85,16 +94,34 @@ def training_loop(agent:DQNAgent,
             proto = state_dict_to_proto(agent.q_net.state_dict())
             servicer.update_weights(proto)
         
-        if step % 500 == 0:
+        now = time.monotonic()
+        dt = now - last_log_time
+        if dt >= 10:
+            curr_pushed = buffer.get_total_pushed()
+            
             with servicer.weights_lock:
                 version = servicer.version
+            
+            updates_per_sec = (step - last_log_step) / dt
+            env_steps_per_sec = (curr_pushed - last_log_pushed) / dt
+            print(f"""
+                ===== Learner =====
+                - Updates per second: {updates_per_sec:.2f}
+                - Env steps per second: {env_steps_per_sec:.2f}""")
+            if env_steps_per_sec != 0:
+                print(f"""
+                - UTD (Update to Data): {updates_per_sec / env_steps_per_sec:.2f} 
+                  """)
+            
             print(f"""
                 ===== Step {step} =====
                 - Model version: {version}
                 - Buffer length: {len(buffer)}
                 - Loss: {sum(past_losses) / len(past_losses):.4f}
                 """)
+            last_log_time, last_log_step, last_log_pushed = now, step, curr_pushed
 
+        
 def main():
     buffer = ThreadSafeReplayBuffer(100000)
     agent = DQNAgent()
