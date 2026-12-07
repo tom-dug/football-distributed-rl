@@ -9,9 +9,15 @@ import time
 import grpc
 from concurrent import futures
 from collections import deque
-from weights_utils import state_dict_to_proto
 import torch
 from datetime import datetime
+import gfootball.env as football_env
+import evaluate
+import weights_utils
+import argparse
+import csv
+import os
+
 
 
 class LearnerService(learner_pb2_grpc.LearnerServiceServicer):
@@ -60,6 +66,12 @@ class LearnerService(learner_pb2_grpc.LearnerServiceServicer):
             return learner_pb2.WeightsResponse(updated=False, model_version=version)
         else:
             return learner_pb2.WeightsResponse(updated=True, model_version=version, tensors=weights)
+    
+    def get_latest_weights(self):
+        with self.weights_lock:
+            version = self.version
+            weights = self.cached_weights
+        return (version, weights)
         
 
 
@@ -91,7 +103,7 @@ def training_loop(agent:DQNAgent,
         step += 1
         
         if step % publish_frequency == 0:
-            proto = state_dict_to_proto(agent.q_net.state_dict())
+            proto = weights_utils.state_dict_to_proto(agent.q_net.state_dict())
             servicer.update_weights(proto)
         
         now = time.monotonic()
@@ -121,27 +133,111 @@ def training_loop(agent:DQNAgent,
                 """)
             last_log_time, last_log_step, last_log_pushed = now, step, curr_pushed
 
-        
+def eval_loop(servicer: LearnerService,
+              buffer: ThreadSafeReplayBuffer,
+              stop_event: threading.Event,
+              env_name:str = "academy_empty_goal",
+              eval_interval: float = 60.0,
+              eval_episodes: int = 20,
+              csv_path: str | None = None):
+    eval_env = football_env.create_environment(
+            env_name=env_name,
+            representation="simple115v2",
+            rewards="scoring,checkpoints",
+            write_full_episode_dumps=False
+        )
+    eval_agent = DQNAgent()
+    best_score = (-1, float("-inf"))
+    last_eval_version = -1
+    start_time = time.monotonic()
+    if csv_path:
+        with open(csv_path, mode="w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["elapsed_s", "total_pushed", "version", "goal_rate", "avg_rewards"])
+    try:
+        while not stop_event.is_set():
+            if stop_event.wait(timeout=eval_interval):
+                break
+            version, proto_weights = servicer.get_latest_weights()
+            if version == 0 or version == last_eval_version:
+                continue
+            weights_dict = weights_utils.proto_to_state_dict(proto_weights)
+            eval_agent.q_net.load_state_dict(weights_dict)
+            elapsed = time.monotonic() - start_time
+            total_pushed = buffer.get_total_pushed()
+            metrics = evaluate.evaluate(eval_agent, eval_env, eval_episodes)
+            last_eval_version = version
+            print(f"""
+                ### Evaluation ###
+                - Time elapsed: {elapsed:.1f}
+                - Total pushed: {total_pushed}
+                - Version: {version}
+                - Goal rate: {metrics["goal_rate"]:.2f}
+                - Average rewards: {metrics["avg_rewards"]:.3f}
+                """)
+            if csv_path:
+                with open(csv_path, mode="a", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow([elapsed, total_pushed, version, metrics["goal_rate"], metrics["avg_rewards"]])
+            
+            current_score = (metrics["goal_rate"], metrics["avg_rewards"])
+            if current_score > best_score:
+                best_score = current_score
+                
+                torch.save(eval_agent.q_net.state_dict(), f"checkpoints/best_{env_name}.pt")
+    finally:
+        eval_env.close()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Starts a learner")
+    parser.add_argument("--env-name", type=str, default="academy_empty_goal")
+    parser.add_argument("--target-utd", type=float, default=0.5)
+    parser.add_argument("--eval-interval", type=float, default=60.0)
+    parser.add_argument("--eval-episodes", type=int, default=20)
+    parser.add_argument("--eval-csv", type=str, default=None)
+    parser.add_argument("--port", type=int, default=50051)
+    return parser.parse_args()
+
+
+
 def main():
+    os.makedirs("checkpoints", exist_ok=True)
+    args = parse_args()
     buffer = ThreadSafeReplayBuffer(100000)
     agent = DQNAgent()
-    initial_weights = state_dict_to_proto(agent.q_net.state_dict())
+    initial_weights = weights_utils.state_dict_to_proto(agent.q_net.state_dict())
     servicer = LearnerService(buffer, initial_weights)
     
     stop_event = threading.Event()
-    thread = threading.Thread(target=training_loop, args=[agent, servicer, buffer, stop_event], daemon=True)
+    thread = threading.Thread(target=training_loop, args=[agent, servicer, buffer, stop_event],
+                              daemon=True,
+                              kwargs={"target_utd": args.target_utd})
+    eval_thread = threading.Thread(target=eval_loop,
+                                   kwargs={
+                                       "servicer": servicer,
+                                       "buffer": buffer,
+                                       "stop_event": stop_event,
+                                       "env_name": args.env_name,
+                                       "eval_interval": args.eval_interval,
+                                       "eval_episodes": args.eval_episodes,
+                                       "csv_path": args.eval_csv
+                                   },
+                                   daemon=True)
     
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     learner_pb2_grpc.add_LearnerServiceServicer_to_server(servicer, server)
-    server.add_insecure_port("[::]:50051")
-    print("Learner gRPC server started on [::]:50051") 
+    server.add_insecure_port(f"[::]:{args.port}")
+    print(f"Learner gRPC server started on [::]:{args.port}") 
     server.start()
     thread.start()
+    eval_thread.start()
     try:
         server.wait_for_termination()
     except KeyboardInterrupt:
         stop_event.set()
         thread.join(timeout=2)
+        eval_thread.join(timeout=5)
         
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         save_path = f"checkpoints/dqn_distributed_{timestamp}.pt"
