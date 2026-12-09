@@ -161,10 +161,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Starts a new worker")
     parser.add_argument("--worker-id", type=str, required=True)
     parser.add_argument("--worker-index", type=int, default=None)
-    parser.add_argument("--num-worker", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--target", type=str, default="localhost:50051")
     parser.add_argument("--epsilon", type=float, default=None)
-    parser.add_argument("--env", type=str, default="academy_empty_goal")
+    parser.add_argument("--env-name", type=str, default="academy_empty_goal")
     parser.add_argument("--batch-push-size", type=int, default=64)
     parser.add_argument("--sync-freq", type=int, default=100)
     return parser.parse_args()
@@ -172,14 +172,14 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.worker_index is not None and args.num_worker is not None:
+    if args.worker_index is not None and args.num_workers is not None:
         if args.epsilon is not None:
-            epsilon = compute_worker_epsilon(args.worker_index, args.num_worker, args.epsilon)
+            epsilon = compute_worker_epsilon(args.worker_index, args.num_workers, args.epsilon)
         else:
-            epsilon = compute_worker_epsilon(args.worker_index, args.num_worker)
+            epsilon = compute_worker_epsilon(args.worker_index, args.num_workers)
     else:
-        if args.worker_index is not None or args.num_worker is not None:
-            raise ValueError("Both worker_index and num_worker need to be given")
+        if args.worker_index is not None or args.num_workers is not None:
+            raise ValueError("Both worker_index and num_workers need to be given")
         elif args.epsilon is not None:
             epsilon = args.epsilon        
         else:
@@ -188,7 +188,7 @@ def main():
     worker = RLWorker(worker_id=args.worker_id,
                       target=args.target,
                       epsilon=epsilon,
-                      env_name=args.env,
+                      env_name=args.env_name,
                       batch_push_size=args.batch_push_size,
                       sync_freq=args.sync_freq)
     try:
